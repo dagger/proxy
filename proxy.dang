@@ -1,0 +1,210 @@
+"""
+A Dagger module for proxying multiple services through a single service.
+
+Forwards any number of Dagger services through one nginx service, each on
+its own frontend port.
+"""
+type Proxy {
+  """
+  Nginx version used for the default base container. Null when a custom base is set.
+  """
+  pub version: String
+
+  """
+  Base container for the proxy. The module replaces /etc/nginx/nginx.conf
+  with its own configuration, so the container must be able to run nginx.
+  """
+  pub base: Container!
+
+  new(
+    """
+    Nginx version used for the default base container.
+    """
+    version: String = null,
+    """
+    Base container for the proxy. Must be able to run nginx.
+    Mutually exclusive with version.
+    """
+    base: Container = null,
+  ) {
+    if (version != null and base != null) {
+      raise "version and base are mutually exclusive"
+    } else {
+      self.version = if (base == null) { version ?? "1.25.3" } else { null }
+      self.base = base ?? container.from("nginx:" + (version ?? "1.25.3"))
+      self
+    }
+  }
+
+  """
+  Services proxied through the nginx frontend.
+  """
+  pub services: [ProxiedService!]! = []
+
+  """
+  Add a service to proxy.
+  """
+  pub withService(
+    """
+    Backend service to proxy.
+    """
+    service: Service!,
+    """
+    Hostname the backend is bound as inside the proxy container; also names
+    its nginx config file.
+    """
+    name: String!,
+    """
+    Port the proxy listens on for this service.
+    """
+    frontend: Int!,
+    """
+    Port the backend service listens on.
+    """
+    backend: Int!,
+    """
+    Proxy raw TCP instead of HTTP.
+    """
+    isTcp: Boolean! = false,
+  ): Proxy! {
+    services += [ProxiedService(
+      service: service,
+      name: name,
+      frontend: frontend,
+      backend: backend,
+      isTcp: isTcp,
+    )]
+    self
+  }
+
+  """
+  Nginx container with every proxied service's config file, service binding,
+  and exposed frontend port.
+  """
+  pub ctr: Container! {
+    services.reduce(base.withNewFile("/etc/nginx/nginx.conf", nginxConf)) { c, svc =>
+      c
+        .withNewFile(svc.configPath, svc.config)
+        .withServiceBinding(svc.name, svc.service)
+        .withExposedPort(svc.frontend)
+    }
+  }
+
+  """
+  The proxy service exposing every configured frontend port.
+  """
+  pub service: Service! {
+    ctr.asService(args: ["nginx", "-g", "daemon off;"])
+  }
+
+  """
+  Nginx config replacing the stock nginx.conf, so TCP stream configs in
+  /etc/nginx/stream.d are included alongside the default http includes.
+  """
+  let nginxConf: String! = """
+    user  nginx;
+    worker_processes  auto;
+
+    error_log  /var/log/nginx/error.log notice;
+    pid        /var/run/nginx.pid;
+
+    events {
+        worker_connections  1024;
+    }
+
+    stream {
+        include /etc/nginx/stream.d/*.conf;
+    }
+
+    http {
+        include       /etc/nginx/mime.types;
+        default_type  application/octet-stream;
+
+        log_format  main  '$remote_addr - $remote_user [$time_local] "$request" '
+                          '$status $body_bytes_sent "$http_referer" '
+                          '"$http_user_agent" "$http_x_forwarded_for"';
+
+        access_log  /var/log/nginx/access.log  main;
+
+        sendfile        on;
+        keepalive_timeout  65;
+
+        include /etc/nginx/conf.d/*.conf;
+    }
+  """
+}
+
+"""
+A single backend service proxied through the nginx frontend.
+"""
+type ProxiedService {
+  """
+  Backend service to proxy.
+  """
+  pub service: Service!
+
+  """
+  Hostname the backend is bound as inside the proxy container; also names
+  its nginx config file.
+  """
+  pub name: String!
+
+  """
+  Port the proxy listens on for this service.
+  """
+  pub frontend: Int!
+
+  """
+  Port the backend service listens on.
+  """
+  pub backend: Int!
+
+  """
+  Whether traffic is proxied as raw TCP instead of HTTP.
+  """
+  pub isTcp: Boolean! = false
+
+  """
+  Path of this service's nginx config file inside the proxy container.
+  """
+  pub configPath: String! {
+    if (isTcp) {
+      "/etc/nginx/stream.d/" + name + ".conf"
+    } else {
+      "/etc/nginx/conf.d/" + name + ".conf"
+    }
+  }
+
+  """
+  Nginx server config proxying the frontend port to the backend service.
+  """
+  pub config: String! {
+    if (isTcp) {
+      ```
+      server {
+          listen ${frontend};
+          listen [::]:${frontend};
+          proxy_pass ${name}:${backend};
+      }
+      ```
+    } else {
+      ```
+      server {
+          listen ${frontend};
+          listen [::]:${frontend};
+
+          server_name ${name};
+
+          location / {
+              proxy_pass http://${name}:${backend};
+              proxy_set_header Host $http_host;
+              proxy_set_header X-Forwarded-Host $http_host;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto $scheme;
+          }
+      }
+      ```
+    }
+  }
+}

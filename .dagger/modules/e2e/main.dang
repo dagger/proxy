@@ -1,0 +1,164 @@
+"""
+End-to-end checks for the Proxy module.
+"""
+type E2e {
+  let assert(condition: Boolean!, message: String!): Void {
+    if (condition == false) {
+      raise message
+    }
+    null
+  }
+
+  """
+  A busybox httpd service serving `message` on port 8000.
+  """
+  let backend(message: String!): Service! {
+    container
+      .from("busybox:1.37")
+      .withNewFile("/www/index.html", message)
+      .withExposedPort(8000)
+      .asService(args: ["httpd", "-f", "-p", "8000", "-h", "/www"])
+  }
+
+  """
+  Fetch a URL through the proxy service, bound as host "prx".
+  """
+  let fetch(prx: Service!, url: String!): String! {
+    container
+      .from("busybox:1.37")
+      .withServiceBinding("prx", prx)
+      .withExec(["wget", "-q", "-O", "-", url])
+      .stdout
+  }
+
+  """
+  An HTTP service must be reachable through its proxy frontend port.
+  """
+  pub httpCheck(): Void @check {
+    let prx = proxy()
+      .withService(backend("hello from http backend"), "web", 8080, 8000)
+      .service
+    assert(
+      fetch(prx, "http://prx:8080").contains("hello from http backend"),
+      "http proxy did not return the backend response",
+    )
+    null
+  }
+
+  """
+  A TCP service must be reachable through its proxy frontend port.
+  """
+  pub tcpCheck(): Void @check {
+    let prx = proxy()
+      .withService(backend("hello from tcp backend"), "db", 8081, 8000, isTcp: true)
+      .service
+    assert(
+      fetch(prx, "http://prx:8081").contains("hello from tcp backend"),
+      "tcp proxy did not return the backend response",
+    )
+    null
+  }
+
+  """
+  Multiple services must be reachable through one proxy, each on its own port.
+  """
+  pub multiServiceCheck(): Void @check {
+    let prx = proxy()
+      .withService(backend("hello from first backend"), "first", 8080, 8000)
+      .withService(backend("hello from second backend"), "second", 8081, 8000)
+      .service
+    assert(
+      fetch(prx, "http://prx:8080").contains("hello from first backend"),
+      "multi-service proxy did not return the first backend response",
+    )
+    assert(
+      fetch(prx, "http://prx:8081").contains("hello from second backend"),
+      "multi-service proxy did not return the second backend response",
+    )
+    null
+  }
+
+  """
+  Public fields must expose the proxied service configuration.
+  """
+  pub introspectionCheck(): Void @check {
+    assert(
+      proxy().version == "1.25.3",
+      "default constructor did not expose the default nginx version",
+    )
+    assert(
+      proxy(version: "1.27.5").version == "1.27.5",
+      "constructor did not expose the configured nginx version",
+    )
+
+    let httpProxied = proxy()
+      .withService(backend("unused"), "web", 8080, 8000)
+      .services.{name, frontend, backend, isTcp, configPath, config}
+    assert(httpProxied.length == 1, "expected exactly one http proxied service")
+    httpProxied.each { svc =>
+      assert(svc.name == "web", "proxied service did not expose its name")
+      assert(svc.frontend == 8080, "proxied service did not expose its frontend port")
+      assert(svc.backend == 8000, "proxied service did not expose its backend port")
+      assert(svc.isTcp == false, "http proxied service reported tcp")
+      assert(
+        svc.configPath == "/etc/nginx/conf.d/web.conf",
+        "http config path was not under conf.d: " + svc.configPath,
+      )
+      assert(
+        svc.config.contains("proxy_pass http://web:8000;"),
+        "http config did not proxy to the backend service",
+      )
+      assert(
+        svc.config.contains("listen 8080;"),
+        "http config did not listen on the frontend port",
+      )
+    }
+
+    let tcpProxied = proxy()
+      .withService(backend("unused"), "db", 5432, 5433, isTcp: true)
+      .services.{isTcp, configPath, config}
+    assert(tcpProxied.length == 1, "expected exactly one tcp proxied service")
+    tcpProxied.each { svc =>
+      assert(svc.isTcp, "tcp proxied service did not report tcp")
+      assert(
+        svc.configPath == "/etc/nginx/stream.d/db.conf",
+        "tcp config path was not under stream.d: " + svc.configPath,
+      )
+      assert(
+        svc.config.contains("proxy_pass db:5433;"),
+        "tcp config did not proxy to the backend service",
+      )
+    }
+    null
+  }
+
+  """
+  A custom base container must be used for the proxy, exclusive with version.
+  """
+  pub baseCheck(): Void @check {
+    let tool = proxy(base: container.from("nginx:1.27.5"))
+    assert(
+      tool.version == null,
+      "base-only constructor exposed an nginx version for a custom base image",
+    )
+
+    let conflict = try {
+      proxy(version: "1.25.3", base: container.from("nginx:1.27.5")).version ?? "missing conflict"
+    } catch {
+      err => err.message
+    }
+    assert(
+      conflict.contains("version and base are mutually exclusive"),
+      "constructor did not reject version and base together: " + conflict,
+    )
+
+    let prx = tool
+      .withService(backend("hello from custom base"), "web", 8080, 8000)
+      .service
+    assert(
+      fetch(prx, "http://prx:8080").contains("hello from custom base"),
+      "custom base proxy did not return the backend response",
+    )
+    null
+  }
+}
